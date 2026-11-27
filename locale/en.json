@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Public gate",
+    "description": "Fixed-token HTTP entry for the DSH Web interface. Visiting /?token=<TOKEN> mints an official DSH browser session and redirects to the clean URL; a wrong token, a missing token without a session, and every pairing path answer 404. Requires a reachable public address and an open port.",
+    "detail": "docs/DETAIL.md"
+  }
+}

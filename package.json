@@ -1,0 +1,25 @@
+{
+  "name": "dsh-public-gate",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Public HTTP entry with a fixed link token for DeepSeek Harness",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-settings"]
+    }
+  }
+}
