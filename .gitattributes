@@ -16,3 +16,6 @@
 *.webp binary
 *.ico  binary
 *.zip  binary
+
+# PowerShell 脚本保留 BOM，否则 Windows PowerShell 5.1 会把中文当 GBK 解析
+*.ps1  text eol=crlf working-tree-encoding=UTF-8

@@ -1,4 +1,4 @@
-# 推送到 GitHub 的一键脚本
+﻿# 推送到 GitHub 的一键脚本
 #
 # 用法：
 #   .\push-github.ps1 -Repo "你的用户名/仓库名"
