@@ -31,3 +31,6 @@ desktop.ini
 *.bak
 *.swp
 *~
+
+# 推送辅助脚本属于开发者本地工具，不入库
+push-github.ps1
