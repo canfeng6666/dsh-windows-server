@@ -32,16 +32,18 @@ DSH 默认只监听 `127.0.0.1`。想从外网访问，通常会卡在三件事�
 
 ```bash
 # 1. 克隆到任意目录
-git clone https://github.com/<你的用户名>/<仓库名>.git
-cd <仓库名>
+git clone https://github.com/canfeng6666/dsh-windows-server.git
+cd dsh-windows-server
 
-# 2. 装进 DSH
-dsh plugin --profile <你的profile> add "$(pwd)"
+# 2. 装进 DSH（profile 名按自己的改，桌面版是 desktop）
+dsh plugin --profile desktop add "$(pwd)"
 ```
 
 Windows PowerShell：
 
 ```powershell
+git clone https://github.com/canfeng6666/dsh-windows-server.git
+cd dsh-windows-server
 dsh plugin --profile desktop add "$PWD"
 ```
 
