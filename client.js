@@ -104,6 +104,7 @@ window.__ModuleLoader__.load({
         fixedToken: '',
         upstreamHost: '',
         publicHost: '',
+        relayPort: '',
         tunnelKind: 'quick',
         tunnelPort: '',
         tunnelToken: '',
@@ -122,6 +123,7 @@ window.__ModuleLoader__.load({
               fixedToken: String(data?.config?.fixedToken ?? ''),
               upstreamHost: String(data?.config?.upstreamHost ?? ''),
               publicHost: String(data?.config?.publicHost ?? ''),
+              relayPort: String(data?.config?.relayPort ?? ''),
               tunnelKind: String(data?.config?.tunnelKind ?? 'quick'),
               tunnelPort: String(data?.config?.tunnelPort ?? ''),
               tunnelToken: String(data?.config?.tunnelToken ?? ''),
@@ -156,15 +158,21 @@ window.__ModuleLoader__.load({
         setSaving(true)
         setMsg(null)
         const isTunnel = form.mode === 'tunnel'
+        const isRelay = form.mode === 'relay'
         const port = Number(form.listenPort)
         const tPort = Number(form.tunnelPort)
-        if (!isTunnel && (!Number.isInteger(port) || port < 1024 || port > 65535)) {
+        const rPort = Number(form.relayPort)
+        if (!isTunnel && !isRelay && (!Number.isInteger(port) || port < 1024 || port > 65535)) {
           setSaving(false)
           return setMsg({ kind: 'err', text: '监听端口必须是 1024–65535 之间的整数' })
         }
         if (isTunnel && (!Number.isInteger(tPort) || tPort < 1024 || tPort > 65535)) {
           setSaving(false)
           return setMsg({ kind: 'err', text: '隧道本地端口必须是 1024–65535 之间的整数' })
+        }
+        if (isRelay && (!Number.isInteger(rPort) || rPort < 1024 || rPort > 65535)) {
+          setSaving(false)
+          return setMsg({ kind: 'err', text: '中转本地端口必须是 1024–65535 之间的整数' })
         }
         if (!form.fixedToken.trim()) {
           setSaving(false)
@@ -181,6 +189,10 @@ window.__ModuleLoader__.load({
             text: '隧道模式必须填「公网域名」：它同时是登记进 trustedHosts 的固定 Host',
           })
         }
+        if (isRelay && !form.publicHost.trim()) {
+          setSaving(false)
+          return setMsg({ kind: 'err', text: '中转模式必须填「公网域名」' })
+        }
         try {
           const r = await fetch('/api/public-gate/save', {
             method: 'POST',
@@ -193,6 +205,7 @@ window.__ModuleLoader__.load({
               fixedToken: form.fixedToken.trim(),
               upstreamHost: form.upstreamHost.trim() || '127.0.0.1',
               publicHost: form.publicHost.trim(),
+              relayPort: Number.isInteger(rPort) ? rPort : 39518,
               tunnelKind: form.tunnelKind,
               tunnelPort: Number.isInteger(tPort) ? tPort : 39518,
               tunnelToken: form.tunnelToken.trim(),
@@ -219,17 +232,21 @@ window.__ModuleLoader__.load({
 
       const runtime = state?.runtime
       const isTunnel = form.mode === 'tunnel'
+      const isRelay = form.mode === 'relay'
       const unchanged =
         form.fixedToken === state?.config?.fixedToken &&
         form.publicHost === state?.config?.publicHost &&
         form.mode === state?.config?.mode &&
         form.listenPort === String(state?.config?.listenPort) &&
+        form.relayPort === String(state?.config?.relayPort) &&
         form.tunnelPort === String(state?.config?.tunnelPort)
       const entry = unchanged
         ? runtime?.entry
         : isTunnel
           ? `${form.publicHost ? 'https://' + form.publicHost : '(待分配隧道域名)'}/?token=${form.fixedToken}`
-          : `http://${form.publicHost || '<公网IP>'}:${form.listenPort}/?token=${form.fixedToken}`
+          : isRelay
+            ? `${form.publicHost ? 'https://' + form.publicHost : '(请填公网域名)'}/?token=${form.fixedToken}`
+            : `http://${form.publicHost || '<公网IP>'}:${form.listenPort}/?token=${form.fixedToken}`
 
       return h(
         'div',
@@ -244,14 +261,16 @@ window.__ModuleLoader__.load({
           h('div', { style: S.entry }, entry)
         ),
 
-        // 访问方式（二选一）
+        // 访问方式（三选一）
         h(
           Field,
           {
             label: '访问方式',
             hint: isTunnel
               ? '由 cloudflared 建立出站隧道，无需公网 IP，也不占用入站端口。'
-              : '本插件直接监听公网网卡，需要服务器有公网 IP 并放行端口。',
+              : isRelay
+                ? '插件只监听回环，由你自己的服务器反代（SSH 反向隧道 + nginx）把流量送进来。'
+                : '本插件直接监听公网网卡，需要服务器有公网 IP 并放行端口。',
           },
           h(
             'div',
@@ -273,6 +292,15 @@ window.__ModuleLoader__.load({
                 onClick: () => set('mode', 'tunnel'),
               },
               'Cloudflare 隧道'
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                style: form.mode === 'relay' ? S.chipActive : S.chip,
+                onClick: () => set('mode', 'relay'),
+              },
+              '服务器中转'
             )
           )
         ),
@@ -298,23 +326,25 @@ window.__ModuleLoader__.load({
         h(
           Field,
           {
-            label: isTunnel ? '公网域名' : '公网地址',
+            label: isTunnel || isRelay ? '公网域名' : '公网地址',
             hint: isTunnel
               ? '隧道的对外域名。同时会作为固定 Host 转发给 DSH，必须登记进 connection.trustedHosts。'
-              : '只用于生成上方访问链接。填你的公网 IP 或域名，不需要写端口和协议。',
+              : isRelay
+                ? '服务器反代用的对外域名，必须已解析到你的服务器。'
+                : '只用于生成上方访问链接。填你的公网 IP 或域名，不需要写端口和协议。',
           },
           h('input', {
             style: { ...S.input, width: 260, ...S.mono },
             value: form.publicHost,
             spellCheck: false,
-            placeholder: isTunnel ? 'dsh.example.com' : '203.0.113.10',
+            placeholder: isTunnel || isRelay ? 'dsh.example.com' : '203.0.113.10',
             onChange: (e) =>
               set('publicHost', e.target.value.replace(/^https?:\/\//, '').replace(/\/.*$/, '')),
           })
         ),
 
         // 直接模式：监听参数
-        isTunnel
+        isTunnel || isRelay
           ? null
           : h(
               'div',
@@ -340,6 +370,27 @@ window.__ModuleLoader__.load({
                 })
               )
             ),
+
+        // 中转模式：本地监听端口
+        isRelay
+          ? h(
+              'div',
+              { style: S.section },
+              h(
+                Field,
+                {
+                  label: '中转本地端口',
+                  hint: '只监听 127.0.0.1；服务器反代 / SSH 反向隧道指向它。',
+                },
+                h('input', {
+                  style: { ...S.input, width: 130 },
+                  value: form.relayPort,
+                  inputMode: 'numeric',
+                  onChange: (e) => set('relayPort', e.target.value.replace(/[^0-9]/g, '')),
+                })
+              )
+            )
+          : null,
 
         // 隧道模式：隧道参数
         isTunnel
@@ -445,7 +496,9 @@ window.__ModuleLoader__.load({
                       ? '启动中…'
                       : '未运行'
                 }`
-              : '') +
+              : isRelay
+                ? '　中转：由外部反代接入'
+                : '') +
             (isTunnel && runtime?.tunnel?.error ? `　错误：${runtime.tunnel.error}` : '')
         ),
 
@@ -482,7 +535,9 @@ window.__ModuleLoader__.load({
           { style: { ...S.hint, borderTop: '1px solid var(--dsh-border-subtle, rgba(128,128,128,0.2))', paddingTop: 12 } },
           isTunnel
             ? '隧道出口是 HTTPS，但你的公网域名仍需登记进 connection.trustedHosts，否则 DSH 会拒绝请求。快速隧道的域名每次启动会变；想让会话稳定就填固定域名并用命名隧道。'
-            : '纯 HTTP 不加密；Web Push 不可用。令牌泄露等同入口泄露，请自行保管。'
+            : isRelay
+              ? '中转模式：插件只监听回环，需要你在服务器上做反代（nginx）并有一条 SSH 反向隧道指向本机端口。域名同样要登记进 connection.trustedHosts。'
+              : '纯 HTTP 不加密；Web Push 不可用。令牌泄露等同入口泄露，请自行保管。'
         )
       )
     }

@@ -45,6 +45,7 @@ const FIELDS = [
   'fixedToken',
   'upstreamHost',
   'publicHost',
+  'relayPort',
   'tunnelKind',
   'tunnelPort',
   'tunnelToken',
@@ -56,16 +57,18 @@ const FIELDS = [
  * 实际取值请在 DSH 的「设置 → 公网入口」里填写，它们会保存到 profile 配置。
  */
 const DEFAULTS = {
-  /** direct = 本机直接监听公网；tunnel = 经 cloudflared 出站 */
+  /** direct = 本机直接监听公网；tunnel = 经 cloudflared 出站；relay = 服务器中转 */
   mode: 'direct',
   listenPort: 39517,
   listenHost: '0.0.0.0',
   fixedToken: '',
   upstreamHost: '127.0.0.1',
-  /** direct 模式作展示链接；tunnel 模式兼作规范化 Host（需登记进 trustedHosts） */
+  /** direct 模式作展示链接；tunnel / relay 模式用作对外域名 */
   publicHost: '',
+  /** relay 模式本地监听端口（外部反代指向它），默认与 tunnelPort 相同 */
+  relayPort: 39518,
   /** quick = 免账号快速隧道；token = 用 Cloudflare 后台给的隧道 token；
-   *  external = 隧道由外部程序提供（SSH 反向隧道 / frp / 自建 nginx），插件不拉起 cloudflared */
+   *  external = 旧写法（等同 mode=relay），保留仅为兼容 */
   tunnelKind: 'quick',
   /** tunnel 模式本地监听端口（cloudflared 指向它） */
   tunnelPort: 39518,
@@ -178,6 +181,19 @@ function tunnelEntryUrl(cfg, tunnelUrl) {
   return base ? `${base}/?token=${cfg.fixedToken}` : '(隧道地址尚未分配)'
 }
 
+/**
+ * relay（服务器中转）模式的展示链接。
+ *
+ * 域名由外部反代决定，插件只管拼出来给人看：优先用 publicHost，
+ * 没填就退回回环地址提示「还没配对外域名」。
+ */
+function relaiEntryUrl(cfg) {
+  const host = stripScheme(cfg.publicHost)
+  if (!host) return '(中转模式：请填写公网域名)'
+  const scheme = /^(localhost|127\.|\[?::1)/.test(host) ? 'http' : 'https'
+  return `${scheme}://${host}/?token=${cfg.fixedToken}`
+}
+
 /** 去掉协议前缀与路径，只留 host[:port] */
 function stripScheme(raw) {
   const s = String(raw || '').trim()
@@ -225,9 +241,17 @@ export function apply(ctx, rawConfig) {
       if (v !== undefined && v !== null && v !== '') cfg[k] = v
     }
   }
-  cfg.mode = cfg.mode === 'tunnel' ? 'tunnel' : 'direct'
-  // external = 隧道由外部程序提供（SSH 反向隧道 / frp / 自建 nginx），
-  // 插件只负责监听回环 + 令牌校验 + 头改写，不拉起 cloudflared。
+  // 三种模式：
+  //   direct —— 本机直接监听公网网卡（有公网 IP 时用）
+  //   tunnel —— 插件自己拉起 cloudflared（Cloudflare 快速/命名隧道）
+  //   relay  —— 服务器中转：插件只监听回环，外部反代/SSH 隧道负责把流量送进来
+  //
+  // 兼容旧配置：早期「服务器中转」被写成 mode=tunnel + tunnelKind=external，
+  // 这里自动升级成 mode=relay，老的 profile 配置不用改。
+  if (cfg.mode === 'tunnel' && cfg.tunnelKind === 'external') {
+    cfg.mode = 'relay'
+  }
+  cfg.mode = cfg.mode === 'tunnel' || cfg.mode === 'relay' ? cfg.mode : 'direct'
   cfg.tunnelKind =
     cfg.tunnelKind === 'token' ? 'token' : cfg.tunnelKind === 'external' ? 'external' : 'quick'
 
@@ -270,14 +294,21 @@ export function apply(ctx, rawConfig) {
     starting: false,
   }
 
-  /** 当前生效的监听端口 */
-  function effectivePort() {
-    return cfg.mode === 'tunnel' ? Number(cfg.tunnelPort) : Number(cfg.listenPort)
+  /** 是否是「只监听回环、外部负责把流量送进来」的模式（tunnel / relay） */
+  function isRelayLike() {
+    return cfg.mode === 'tunnel' || cfg.mode === 'relay'
   }
 
-  /** 当前生效的监听地址：隧道模式只监听回环 */
+  /** 当前生效的监听端口（relay 模式用 relayPort，tunnel 用 tunnelPort） */
+  function effectivePort() {
+    if (cfg.mode === 'relay') return Number(cfg.relayPort || cfg.tunnelPort || 39518)
+    if (cfg.mode === 'tunnel') return Number(cfg.tunnelPort)
+    return Number(cfg.listenPort)
+  }
+
+  /** 当前生效的监听地址：隧道 / 中转模式只监听回环 */
   function effectiveHost() {
-    return cfg.mode === 'tunnel' ? '127.0.0.1' : String(cfg.listenHost)
+    return isRelayLike() ? '127.0.0.1' : String(cfg.listenHost)
   }
 
   /** 隧道模式下转发用的固定 authority */
@@ -320,11 +351,11 @@ export function apply(ctx, rawConfig) {
    *
    * DSH 的 Cookie 名与签名都绑定 authority，签发与校验必须用同一个值：
    *   direct —— 用浏览器真实 Host（trustedHosts 里已登记）。
-   *   tunnel —— 用规范化的固定 authority，隧道地址随机也不影响会话。
+   *   tunnel / relay —— 用回环 authority，与外部域名无关，会话 Cookie 稳定。
    */
   function requestAuthority(req) {
-    if (cfg.mode === 'tunnel') {
-      // 回环 authority：绕过 remote-web-ui 的设备配对门，并让会话 Cookie 稳定
+    if (isRelayLike()) {
+      // 回环 authority：不依赖外部域名，且 DSH 围栏天然放行
       return loopbackAuthority() || stripScheme(req.headers?.host)
     }
     const host = req.headers?.host
@@ -335,7 +366,7 @@ export function apply(ctx, rawConfig) {
 
   /** 按模式选择合适的头改写方式 */
   function outgoingHeaders(req, authority) {
-    if (cfg.mode === 'tunnel') return rewriteHeaders(req.rawHeaders, authority)
+    if (isRelayLike()) return rewriteHeaders(req.rawHeaders, authority)
     return passthroughHeaders(req.rawHeaders)
   }
 
@@ -355,7 +386,7 @@ export function apply(ctx, rawConfig) {
    */
   function upstreamPath(rawUrl) {
     const u = String(rawUrl || '/')
-    if (cfg.mode !== 'tunnel') return u
+    if (!isRelayLike()) return u
     if (!u.startsWith('/remote/')) return u
     const rest = u.slice('/remote'.length)
     if (!rest.startsWith('/')) return u
@@ -579,6 +610,7 @@ export function apply(ctx, rawConfig) {
               fixedToken: cfg.fixedToken,
               upstreamHost: cfg.upstreamHost,
               publicHost: cfg.publicHost,
+              relayPort: cfg.relayPort,
               tunnelKind: cfg.tunnelKind,
               tunnelPort: cfg.tunnelPort,
               tunnelToken: cfg.tunnelToken ? '已设置' : '',
@@ -594,7 +626,9 @@ export function apply(ctx, rawConfig) {
               entry:
                 cfg.mode === 'tunnel'
                   ? tunnelEntryUrl(cfg, tunnel.url)
-                  : directEntryUrl(cfg),
+                  : cfg.mode === 'relay'
+                    ? relaiEntryUrl(cfg)
+                    : directEntryUrl(cfg),
               tunnel: {
                 url: tunnel.url,
                 starting: tunnel.starting,
@@ -842,6 +876,9 @@ export function apply(ctx, rawConfig) {
       info(`listening ${host}:${port} (mode=${cfg.mode})`)
       if (cfg.mode === 'tunnel') {
         startTunnel()
+      } else if (cfg.mode === 'relay') {
+        // 中转模式：不拉起任何进程，隧道由外部（SSH -R / frp / nginx）负责
+        info(`relay 模式：仅监听回环 ${host}:${port}，入口 ${relaiEntryUrl(cfg)}`)
       } else {
         info(`entry ${directEntryUrl(cfg)}`)
       }
