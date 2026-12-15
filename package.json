@@ -1,9 +1,9 @@
 {
   "name": "dsh-public-gate",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "type": "module",
-  "description": "Public HTTP entry with a fixed link token for DeepSeek Harness",
+  "description": "Public HTTP entry for DeepSeek Harness with a fixed link token — direct public IP or Cloudflare tunnel",
   "main": "index.js",
   "exports": {
     ".": "./index.js",
