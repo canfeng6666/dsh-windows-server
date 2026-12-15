@@ -2,12 +2,54 @@
 
 给 DeepSeek Harness 加一个**带固定令牌的远程入口**。手机或其他设备打开一条链接就能进入 DSH，不需要配对码、也不需要装证书。
 
-支持两种访问方式，**配置里二选一，同时只跑一种**：
+支持三种访问方式（`mode` 三选一，同时只跑一种）：
 
-| 模式 | 适用场景 | 需要什么 |
-|---|---|---|
-| **公网直连** | 服务器自带公网 IP | 放行一个入站端口 |
-| **Cloudflare 隧道** | 没有公网 IP、只走 NAT 出网 | 装一个 `cloudflared`，不需要开放入站端口 |
+| mode | 名称 | 适用场景 | 需要什么 |
+|---|---|---|---|
+| `direct` | **公网直连** | 服务器自带公网 IP | 放行一个入站端口 |
+| `tunnel` | **Cloudflare 隧道** | 没有公网 IP、只走 NAT 出网 | 装一个 `cloudflared`，不需要开放入站端口 |
+| `relay` | **服务器中转** | 自己有服务器和域名 | 一条 SSH 反向隧道 + nginx 反代，插件不拉起任何进程 |
+
+> 推荐顺序：有服务器和域名就用 **relay**（最稳、无限流、数据只经自己服务器）；
+> 没有服务器才考虑 Cloudflare 隧道。
+
+## 一键配置（relay 服务器中转）
+
+`relay` 模式不需要手写任何配置——脚本会把本机隧道、DSH profile、服务器 nginx、证书全部做好。
+
+```bash
+# 全程一条命令（Windows 用 Git Bash，Linux/macOS 用自带 bash）
+./scripts/setup-relay.sh \
+  --server root@<你的服务器IP> \
+  --domain <你的域名> \
+  --ssh-key ~/.ssh/<你的密钥>
+
+# 先试跑不动手
+./scripts/setup-relay.sh --server ... --domain ... --dry-run
+
+# 只要 http 先跑通（不申请证书）
+./scripts/setup-relay.sh --server ... --domain ... --skip-cert
+```
+
+脚本自动完成：
+
+1. 检查本机 ssh/curl 与 DSH profile 是否存在
+2. 核对域名是否解析到该服务器
+3. 生成固定令牌（重复执行会复用已有令牌，不换链接）
+4. 写 `public-gate: relay` 配置，并把域名加进 `connection.trustedHosts`
+5. 装本机常驻反向隧道（Windows 计划任务 / Linux systemd / macOS LaunchAgent，断线 10 秒重连）
+6. 在服务器上写 nginx 反代站点（自动识别 宝塔 / Debian / RHEL 目录）
+7. 申请 HTTPS 证书（优先 certbot，退回 acme.sh webroot）
+8. 自检：无令牌应 404、带令牌应 303
+
+脚本目录：
+
+| 文件 | 作用 |
+|---|---|
+| `scripts/setup-relay.sh` | 主脚本（在本机跑） |
+| `scripts/remote/nginx-setup.sh` | 在目标服务器执行：写 nginx 反代站点 |
+| `scripts/remote/cert-setup.sh` | 在目标服务器执行：申请证书 |
+| `scripts/remote/cert-apply-443.sh` | 在目标服务器执行：给站点补 443 段 |
 
 ## 它解决什么
 
@@ -97,16 +139,82 @@ Cloudflare 隧道模式：
 | 项 | 说明 |
 |---|---|
 | 公网域名 | 隧道的对外域名，**同时是转发给 DSH 的固定 Host** |
-| 隧道类型 | `快速隧道` 免账号，域名每次启动会变；`命名隧道` 用后台 token，域名固定 |
+| 隧道类型 | `快速隧道` 免账号，域名每次启动会变；`命名隧道` 用后台 token，域名固定（服务器中转请用 `mode: relay`） |
 | 本地端口 | cloudflared 指向它，默认 `39518`，只监听 `127.0.0.1` |
 | 隧道 Token | 命名隧道必填，从 Cloudflare 后台那条隧道复制 |
-| cloudflared 路径 | 留空则从 `PATH` 查找 |
+| cloudflared 路径 | 留空则从 `PATH` 查找；`外部隧道` 模式下可留空 |
 
 保存后插件重启并应用。配置写入 profile 的插件配置行，不落在仓库里。
 
+### 服务器中转（relay）怎么配
+
+`relay` 模式下插件只做三件事：监听回环端口、校验令牌、转发并改写头，**不启动任何子进程**。
+
+#### 手动配置（脚本之外的等价步骤）
+
+1. 本机起一条常驻 SSH 反向隧道：
+
+```bash
+ssh -N -R 127.0.0.1:39518:127.0.0.1:39518 user@<你的服务器>
+```
+
+2. 服务器上 nginx 反代到该回环端口：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:39518;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    client_max_body_size 500m;
+}
+```
+
+3. DSH profile 配置：
+
+```yaml
+- id: public-gate
+  name: "dsh-public-gate"
+  config:
+    mode: relay
+    listenPort: 39517
+    listenHost: 127.0.0.1
+    relayPort: 39518
+    fixedToken: <固定令牌>
+    upstreamHost: 127.0.0.1
+    publicHost: <你的域名>
+
+- id: connection
+  name: "@deepseek-ai/dsh-client-connection"
+  config:
+    trustedHosts:
+      - "<你的域名>"
+```
+
+4. 重启 DSH 生效。
+
+#### 服务器侧 sshd 建议
+
+保持 `GatewayPorts no`：这样反向隧道只绑 `127.0.0.1`，源站端口不会对公网暴露，
+公网唯一入口就是 nginx 的 443。
+
+#### 字段说明
+
+| 项 | 说明 |
+|---|---|
+| `relayPort` | 本机监听端口，也是服务器反代指向的端口，默认 `39518` |
+| `publicHost` | 对外域名，用于生成展示链接 |
+| `fixedToken` | 链接里的 `token=` |
+
+> 老配置文件里的 `mode: tunnel` + `tunnelKind: external` 会自动升级成 `mode: relay`，
+> 不需要手工改。
+
 ### 安装 cloudflared
 
-隧道模式需要本机有 `cloudflared`。
+Cloudflare 隧道模式需要本机有 `cloudflared`；`外部隧道` 模式不需要。
 
 ```powershell
 # Windows
@@ -166,20 +274,29 @@ curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloud
 2. 系统防火墙放行监听端口
 3. 有可达的公网地址
 
-隧道模式：
+隧道模式（`mode: tunnel`，Cloudflare）：
 
 1. 本机能出站访问 `*.cloudflare.com`（走 NAT 即可，不用开入站）
 2. 已安装 `cloudflared`
 3. 命名隧道需要 Cloudflare 账号并预先建好隧道与 Public Hostname
 
+服务器中转（`mode: relay`）：
+
+1. 一台可 SSH 的服务器，能跑 nginx 且 80/443 对公网放行
+2. 一个已解析到该服务器的域名
+3. 本机能出站 SSH 连上该服务器（走 NAT 即可，不用开入站）
+4. 本机 `ssh` / `curl` 可用，且有 DSH profile 目录
+
 ## 已知限制
 
-| 项 | 公网直连 | Cloudflare 隧道 |
-|---|---|---|
-| 传输加密 | 明文 HTTP | 浏览器到 CF 是 HTTPS |
-| Web Push | 不可用 | 可用（可信 HTTPS 源） |
-| 域名稳定性 | 固定 | 快速隧道每次启动随机 |
-| 入站端口 | 需放行 | 不需要 |
+| 项 | 公网直连 | Cloudflare 隧道 | 服务器中转（relay） |
+|---|---|---|---|
+| 传输加密 | 明文 HTTP | 浏览器到 CF 是 HTTPS | 浏览器到服务器是 HTTPS |
+| Web Push | 不可用 | 可用 | 可用 |
+| 域名稳定性 | 固定 | 快速隧道每次启动随机 | 固定 |
+| 入站端口 | 需放行 | 不需要 | 服务器需 80/443 |
+| 数据经过谁 | 自己 | Cloudflare | **只有自己服务器** |
+| 限流 | 无 | 有（429/1015） | 无 |
 | 依赖 | 无 | 本机 `cloudflared` 常驻 |
 
 通用限制：

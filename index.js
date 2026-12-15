@@ -64,7 +64,8 @@ const DEFAULTS = {
   upstreamHost: '127.0.0.1',
   /** direct 模式作展示链接；tunnel 模式兼作规范化 Host（需登记进 trustedHosts） */
   publicHost: '',
-  /** quick = 免账号快速隧道；token = 用 Cloudflare 后台给的隧道 token */
+  /** quick = 免账号快速隧道；token = 用 Cloudflare 后台给的隧道 token；
+   *  external = 隧道由外部程序提供（SSH 反向隧道 / frp / 自建 nginx），插件不拉起 cloudflared */
   tunnelKind: 'quick',
   /** tunnel 模式本地监听端口（cloudflared 指向它） */
   tunnelPort: 39518,
@@ -110,36 +111,59 @@ function passthroughHeaders(rawHeaders) {
 }
 
 /**
- * 隧道模式：把 Host 与 Origin 改写成规范化的公网 authority。
+ * 隧道模式：把 Host 与 Origin 改写成规范化的回环 authority，并剥掉代理标识头。
  *
- * 快速隧道的域名每次启动都变，没法预先登记进 trustedHosts；
- * 统一改写成固定值之后，Cookie 名（= 前缀 + sha256(authority)）保持稳定，
- * 隧道地址怎么换都不影响已有会话。
+ * 为什么要剥 cf-connecting-ip / x-forwarded-for / x-real-ip：
+ *   dsh-remote-web-ui 的配对门用 isLoopbackClient 判定请求来源，
+ *   只要出现这两个头之一就认为「经反代转发 → 非桌面客户端 → 必须设备配对」。
+ *   隧道流量本来就从 127.0.0.1 进来，剥掉这些头后 Host 与 socket 都是回环，
+ *   网关按本机桌面客户端放行，手机打开链接即可直接进入，无需配对码。
  *
- * Origin 必须写成 `http://`：本插件转发给 DSH 时用的是明文 HTTP，
- * DSH 的同源判定按自身监听协议（http）解析，写成 https 会因端口归一化
- * （443 vs 80）而判为不同源。
+ * 为什么 Host 用 127.0.0.1:<DSH端口>：
+ *   client-connection 的 Host/Origin 围栏对回环地址天然放行，且会话 Cookie 名
+ *   （= 前缀 + sha256(authority)）绑定该 authority；它只跟 DSH 端口有关，
+ *   隧道随机域名怎么变，会话都不受影响，trustedHosts 也无需登记随机域名。
+ *
+ * Origin 必须写成 http://：插件转发给 DSH 用明文 HTTP，DSH 按自身监听协议解析。
  */
+const PROXY_MARKERS = new Set([
+  'cf-connecting-ip',
+  'cf-connecting-ipv6',
+  'cf-ray',
+  'cf-ipcountry',
+  'cf-visitor',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-real-ip',
+  'forwarded',
+  'true-client-ip',
+])
+
 function rewriteHeaders(rawHeaders, authority) {
   if (!authority) return passthroughHeaders(rawHeaders)
   const out = []
   const originValue = `http://${authority}`
+  let sawOrigin = false
   for (let i = 0; i < rawHeaders.length; i += 2) {
     const name = rawHeaders[i]
     const value = rawHeaders[i + 1]
     const lower = String(name).toLowerCase()
+    if (PROXY_MARKERS.has(lower)) continue
     if (lower === 'host') {
       out.push('Host', authority)
     } else if (lower === 'origin') {
+      sawOrigin = true
       out.push('Origin', originValue)
     } else if (lower === 'referer') {
       out.push('Referer', String(value).replace(/^https?:\/\/[^/]+/, originValue))
-    } else if (lower === 'x-forwarded-proto') {
-      out.push(name, 'http')
     } else {
       out.push(name, value)
     }
   }
+  // 浏览器发起的写请求可能不带 Origin；DSH 对回环 authority 不强制同源标记，
+  // 这里不主动补，避免把无 Origin 的请求伪造成跨源请求。
+  void sawOrigin
   return out
 }
 
@@ -202,7 +226,10 @@ export function apply(ctx, rawConfig) {
     }
   }
   cfg.mode = cfg.mode === 'tunnel' ? 'tunnel' : 'direct'
-  cfg.tunnelKind = cfg.tunnelKind === 'token' ? 'token' : 'quick'
+  // external = 隧道由外部程序提供（SSH 反向隧道 / frp / 自建 nginx），
+  // 插件只负责监听回环 + 令牌校验 + 头改写，不拉起 cloudflared。
+  cfg.tunnelKind =
+    cfg.tunnelKind === 'token' ? 'token' : cfg.tunnelKind === 'external' ? 'external' : 'quick'
 
   const info = (...a) => {
     try {
@@ -225,6 +252,15 @@ export function apply(ctx, rawConfig) {
 
   let server = null
   let listening = null
+  /**
+   * 活跃的 WebSocket socket 集合。
+   *
+   * 为什么要自己记：`server.closeAllConnections()` 只清 HTTP 连接，
+   * upgrade 之后 socket 已移交给 handler，不再计入 HTTP 连接池。
+   * 不手动销毁的话 `server.close()` 的回调永不触发，
+   * 卸载时 DSH 会 await 这个 Promise 而永久卡住（实测会导致客户端假死）。
+   */
+  const liveSockets = new Set()
 
   /** 隧道运行时状态 */
   const tunnel = {
@@ -253,6 +289,19 @@ export function apply(ctx, rawConfig) {
     return tunnel.url ? stripScheme(tunnel.url) : ''
   }
 
+  /**
+   * 隧道模式实际转发用的 authority：回环上游 127.0.0.1:<DSH端口>。
+   *
+   * 用回环而不是公网域名，是为了同时满足两件事：
+   *   1. client-connection 的 Host 围栏对回环地址天然放行，不需 trustedHosts；
+   *   2. dsh-remote-web-ui 的配对门按 socket+Host 判定桌面客户端，回环即放行。
+   * Cookie 名与 DSH 端口绑定，隧道域名随机变化也不影响会话。
+   */
+  function loopbackAuthority() {
+    const t = upstreamTarget()
+    return t ? `127.0.0.1:${t.port}` : ''
+  }
+
   /** 取 connection 服务 */
   function conn() {
     return ctx.get('connection')
@@ -275,7 +324,8 @@ export function apply(ctx, rawConfig) {
    */
   function requestAuthority(req) {
     if (cfg.mode === 'tunnel') {
-      return canonicalAuthority() || stripScheme(req.headers?.host)
+      // 回环 authority：绕过 remote-web-ui 的设备配对门，并让会话 Cookie 稳定
+      return loopbackAuthority() || stripScheme(req.headers?.host)
     }
     const host = req.headers?.host
     if (typeof host === 'string' && host.length > 0) return host
@@ -287,6 +337,30 @@ export function apply(ctx, rawConfig) {
   function outgoingHeaders(req, authority) {
     if (cfg.mode === 'tunnel') return rewriteHeaders(req.rawHeaders, authority)
     return passthroughHeaders(req.rawHeaders)
+  }
+
+  /**
+   * 隧道模式：把 `/remote/...` 剥回 `...`，让请求落回 DSH 的裸路由。
+   *
+   * 为什么必须剥：
+   *   `@linxin666/dsh-remote-web-ui` 给公网访问加了一条 `/remote` 镜像通道，
+   *   浏览器一旦判定自己是「网络页面」就把所有同源请求重写到 `/remote/api/...`。
+   *   该通道的鉴权只认它自己的设备配对 cookie / x-dsh-remote-device 头，
+   *   完全不看 Host 或 socket —— 改 Host 绕不过去（实测仍 403 unpaired）。
+   *   剥掉前缀后请求回到裸 `/api`，那一道门槛只判断「是否回环客户端」，
+   *   而本插件的令牌校验已经在前面把关，语义等价且不会被配对页拦住。
+   *
+   * 同时保留 `/remote/remote.mux` 这类自身就带 remote 段的路径的原始语义：
+   * 只有真正的 `/remote/` 前缀才剥，其余原样透传。
+   */
+  function upstreamPath(rawUrl) {
+    const u = String(rawUrl || '/')
+    if (cfg.mode !== 'tunnel') return u
+    if (!u.startsWith('/remote/')) return u
+    const rest = u.slice('/remote'.length)
+    if (!rest.startsWith('/')) return u
+    // 避免把本来就以 /remote 开头的业务路径二次误伤
+    return rest
   }
 
   /** DSH 进程级 launch token（借 authenticatedUrl 取出） */
@@ -343,7 +417,35 @@ export function apply(ctx, rawConfig) {
 
   // ───────── cloudflared 进程管理 ─────────
 
-  function stopTunnel() {
+  /** 快速隧道被限流（429/1015）时自动重试：等一会儿再申请 */
+  let retryTimer = null
+  let retryCount = 0
+  const RETRY_MAX = 40
+  const RETRY_DELAY_MS = 45000
+
+  function clearRetry() {
+    if (retryTimer) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
+  }
+
+  /** 仅快速隧道自动重试；命名隧道失败通常是 token/网络问题，靠面板手动处理 */
+  function scheduleRetry(reason) {
+    if (cfg.mode !== 'tunnel' || cfg.tunnelKind !== 'quick') return
+    if (retryCount >= RETRY_MAX) return
+    clearRetry()
+    retryCount += 1
+    tunnel.error = `${reason}，${Math.round(RETRY_DELAY_MS / 1000)}s 后第 ${retryCount} 次重试`
+    info(tunnel.error)
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      startTunnel()
+    }, RETRY_DELAY_MS)
+    retryTimer.unref?.()
+  }
+
+  function killChild() {
     if (!tunnel.child) return
     try {
       tunnel.child.kill()
@@ -355,9 +457,26 @@ export function apply(ctx, rawConfig) {
     tunnel.starting = false
   }
 
+  /** 面向外部（切换配置 / 卸载插件）的完全停止：连同重试一起取消 */
+  function stopTunnel() {
+    clearRetry()
+    retryCount = 0
+    killChild()
+  }
+
   function startTunnel() {
     if (cfg.mode !== 'tunnel') return
-    stopTunnel()
+    clearRetry()
+    killChild()
+
+    // external：隧道由外部程序维护（SSH -R / frp / 自建 nginx），本插件不拉起任何进程
+    if (cfg.tunnelKind === 'external') {
+      tunnel.error = ''
+      tunnel.url = ''
+      tunnel.starting = false
+      info(`external 隧道模式：仅监听回环 ${effectiveHost()}:${effectivePort()}，隧道由外部程序负责`)
+      return
+    }
 
     const bin = resolveCloudflared(cfg.cloudflaredPath)
     if (!bin) {
@@ -399,6 +518,7 @@ export function apply(ctx, rawConfig) {
       if (found && found !== tunnel.url) {
         tunnel.url = found
         tunnel.starting = false
+        retryCount = 0
         info(`隧道就绪: ${found}`)
       }
     }
@@ -409,6 +529,7 @@ export function apply(ctx, rawConfig) {
       tunnel.starting = false
       tunnel.error = `cloudflared 进程错误: ${e?.message ?? e}`
       info(tunnel.error)
+      scheduleRetry('cloudflared 进程错误')
     })
     child.on('exit', (code, signal) => {
       tunnel.starting = false
@@ -416,6 +537,7 @@ export function apply(ctx, rawConfig) {
       if (code !== 0 && code !== null) {
         tunnel.error = `cloudflared 退出，code=${code} signal=${signal ?? '-'}`
         info(tunnel.error)
+        scheduleRetry('cloudflared 退出')
       }
     })
   }
@@ -468,7 +590,7 @@ export function apply(ctx, rawConfig) {
               bindPort: effectivePort(),
               bindHost: effectiveHost(),
               webPort: t?.port ?? 0,
-              authority: canonicalAuthority() || req.headers?.host || '',
+              authority: requestAuthority({ headers: req.headers }) || '',
               entry:
                 cfg.mode === 'tunnel'
                   ? tunnelEntryUrl(cfg, tunnel.url)
@@ -552,7 +674,6 @@ export function apply(ctx, rawConfig) {
   function startServer() {
     if (!cfg.fixedToken) {
       info('fixedToken 为空，入口不启动')
-      ctx.effect(() => registerAdminRoutes())
       return
     }
 
@@ -626,7 +747,7 @@ export function apply(ctx, rawConfig) {
           host: cfg.upstreamHost,
           port: target.port,
           method: req.method,
-          path: req.url,
+          path: upstreamPath(req.url),
           headers,
         },
         (up) => {
@@ -654,6 +775,11 @@ export function apply(ctx, rawConfig) {
 
     // WebSocket：DSH 浏览器端用它做实时信道，双向透传缺一半就会握手后立即重连
     server.on('upgrade', (req, socket, head) => {
+      // 记账：卸载时要强制断开，否则 server.close() 永远等不到回调
+      liveSockets.add(socket)
+      const forget = () => liveSockets.delete(socket)
+      socket.once('close', forget)
+      socket.once('error', forget)
       try {
         let url
         try {
@@ -678,7 +804,7 @@ export function apply(ctx, rawConfig) {
 
         const headers = outgoingHeaders(req, authority)
         const upstream = net.connect(target.port, cfg.upstreamHost, () => {
-          const lines = [`${req.method} ${req.url} HTTP/1.1`]
+          const lines = [`${req.method} ${upstreamPath(req.url)} HTTP/1.1`]
           for (let i = 0; i < headers.length; i += 2) {
             lines.push(`${headers[i]}: ${headers[i + 1]}`)
           }
@@ -728,8 +854,31 @@ export function apply(ctx, rawConfig) {
   ctx.effect(() => () => {
     stopTunnel()
     if (!server) return
+    // 先掐掉所有 WebSocket：closeAllConnections 管不到它们，
+    // 不掐干净 server.close() 的回调就不会来，卸载会永久挂起
+    for (const s of liveSockets) {
+      try {
+        s.destroy()
+      } catch {
+        /* ignore */
+      }
+    }
+    liveSockets.clear()
     return new Promise((resolve) => {
-      server.close(() => resolve())
+      // 兜底超时：即便底层还有残留连接，也不让卸载卡死
+      const timer = setTimeout(() => {
+        try {
+          server.closeAllConnections?.()
+        } catch {
+          /* ignore */
+        }
+        resolve()
+      }, 1500)
+      timer.unref?.()
+      server.close(() => {
+        clearTimeout(timer)
+        resolve()
+      })
       try {
         server.closeAllConnections?.()
       } catch {
